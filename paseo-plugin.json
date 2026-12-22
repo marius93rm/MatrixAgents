@@ -1,0 +1,10 @@
+{
+  "id": "agent-board",
+  "name": "Matrix",
+  "icon": "assets/matrix-icon.png",
+  "description": "Lavagna di chat agente affiancate, in tempo reale, con composer per i messaggi.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList as NativeFlatList,
   Keyboard,
+  Linking,
+  Platform,
   Pressable,
   Text,
   View,
@@ -30,6 +32,7 @@ import {
   type BoardTimelineRow,
 } from "./timeline";
 import { capturePointer, subscribeToVerticalWheel } from "./web";
+import { useReduceMotion } from "./motion";
 
 const TIMELINE_PAGE_SIZE = 96;
 const MAX_TIMELINE_PAGES = 8;
@@ -46,6 +49,8 @@ function previewTimelineRows(rows: readonly BoardTimelineRow[]): {
   let activityCount = 0;
 
   for (let index = rows.length - 1; index >= 0; index -= 1) {
+    // Stop as soon as both caps are reached instead of scanning the entire timeline.
+    if (messageCount >= MAX_VISIBLE_MESSAGES && activityCount >= MAX_VISIBLE_ACTIVITY_ROWS) break;
     const row = rows[index];
     if (isConversationMessage(row)) {
       if (messageCount >= MAX_VISIBLE_MESSAGES) continue;
@@ -56,7 +61,6 @@ function previewTimelineRows(rows: readonly BoardTimelineRow[]): {
     }
 
     preview.push(row);
-    if (messageCount >= MAX_VISIBLE_MESSAGES && activityCount >= MAX_VISIBLE_ACTIVITY_ROWS) break;
   }
 
   preview.reverse();
@@ -179,29 +183,33 @@ export const AgentColumn = memo(function AgentColumn({
     let syncing = true;
     let generation = 0;
     const pendingRows = new Map<string, BoardTimelineRow>();
-    const streamRows = new Map<string, BoardTimelineRow>();
-    let streamTimer: ReturnType<typeof setTimeout> | null = null;
+    const queuedRows = new Map<string, BoardTimelineRow>();
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const handle = paseo.agents.ref(agentId);
 
-    const clearStreamRows = () => {
-      if (streamTimer !== null) clearTimeout(streamTimer);
-      streamTimer = null;
-      streamRows.clear();
+    const clearQueuedRows = () => {
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      flushTimer = null;
+      queuedRows.clear();
     };
 
-    const flushStreamRows = () => {
-      if (streamTimer !== null) clearTimeout(streamTimer);
-      streamTimer = null;
-      if (disposed || syncing || streamRows.size === 0) return;
-      const batch = [...streamRows.values()];
-      streamRows.clear();
+    const flushQueuedRows = () => {
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      flushTimer = null;
+      if (disposed || syncing || queuedRows.size === 0) return;
+      const batch = [...queuedRows.values()];
+      queuedRows.clear();
       commitRows((current) => mergeRecentRows(current, batch));
     };
 
-    const queueStreamRow = (row: BoardTimelineRow) => {
-      streamRows.set(timelineUpdateKey(row), row);
-      if (streamTimer === null) {
-        streamTimer = setTimeout(flushStreamRows, STREAM_UPDATE_INTERVAL_MS);
+    const queueRow = (row: BoardTimelineRow, immediate = false) => {
+      queuedRows.set(timelineUpdateKey(row), row);
+      if (immediate) {
+        flushQueuedRows();
+        return;
+      }
+      if (flushTimer === null) {
+        flushTimer = setTimeout(flushQueuedRows, STREAM_UPDATE_INTERVAL_MS);
       }
     };
 
@@ -209,7 +217,7 @@ export const AgentColumn = memo(function AgentColumn({
       const currentGeneration = ++generation;
       syncing = true;
       pendingRows.clear();
-      clearStreamRows();
+      clearQueuedRows();
       setLoading(true);
       setLoadError(null);
       try {
@@ -236,7 +244,7 @@ export const AgentColumn = memo(function AgentColumn({
           return count;
         };
         let loadedMessageCount = countMessages(page.entries);
-
+        // Load older pages sequentially (bounded) until we have enough recent messages.
         while (
           loadedMessageCount < MAX_VISIBLE_MESSAGES &&
           hasOlder &&
@@ -306,18 +314,14 @@ export const AgentColumn = memo(function AgentColumn({
           phase,
         );
         if (syncing) pendingRows.set(timelineUpdateKey(row), row);
-        else if (row.phase === "streaming") queueStreamRow(row);
-        else {
-          flushStreamRows();
-          commitRows((current) => mergeRecentRows(current, [row]));
-        }
+        else queueRow(row, row.phase !== "streaming");
       } else if (update.event.type === "turn_completed") {
         if (syncing) {
           for (const [key, row] of pendingRows) {
             if (row.phase === "streaming") pendingRows.set(key, { ...row, phase: "complete" });
           }
         } else {
-          flushStreamRows();
+          flushQueuedRows();
           commitRows((current) =>
             current.map((row) =>
               row.phase === "streaming" ? { ...row, phase: "complete" } : row,
@@ -348,7 +352,7 @@ export const AgentColumn = memo(function AgentColumn({
     return () => {
       disposed = true;
       generation += 1;
-      clearStreamRows();
+      clearQueuedRows();
       void subscription.release();
     };
   }, [agentId, commitRows, paseo, timelineRetry]);
@@ -471,16 +475,15 @@ export const AgentColumn = memo(function AgentColumn({
     [expanded, rows],
   );
   const previewRows = preview.rows;
-  const visibleRows = showAllLoadedRows ? rows : previewRows;
-  const visibleMessageCount = useMemo(() => {
-    if (!expanded) return 0;
-    if (!showAllLoadedRows) return preview.messageCount;
+  const visibleRows = expanded ? (showAllLoadedRows ? rows : previewRows) : EMPTY_PREVIEW.rows;
+  const totalMessageCount = useMemo(() => {
     let count = 0;
     for (const row of rows) {
       if (isConversationMessage(row)) count += 1;
     }
     return count;
-  }, [expanded, preview.messageCount, rows, showAllLoadedRows]);
+  }, [rows]);
+  const visibleMessageCount = showAllLoadedRows ? totalMessageCount : preview.messageCount;
 
   const actionButtonStyle = (pressed: boolean, disabled = false) => ({
     width: 44,
@@ -516,33 +519,40 @@ export const AgentColumn = memo(function AgentColumn({
     ? ({ onKeyDown: onReorderKeyDown } as unknown as PressableProps)
     : {};
 
+  const reduceMotion = useReduceMotion();
+
   const toggleExpanded = useCallback(() => {
-    if (expanded) Keyboard.dismiss();
-    else setRows(rowsRef.current);
-    setExpanded((current) => !current);
+    if (expanded) {
+      Keyboard.dismiss();
+      setExpanded(false);
+      return;
+    }
+    setRows(rowsRef.current);
+    followLatest.current = true;
+    userScrollIntent.current = false;
+    setShowJumpToLatest(false);
+    setExpanded(true);
   }, [expanded]);
 
   const scrollToLatest = useCallback((animated: boolean) => {
     const list = feedRef.current;
     if (!list) return;
-    const metrics = scrollMetrics.current;
-    const offset = Math.max(0, metrics.contentHeight - metrics.viewportHeight);
-    list.scrollToOffset({ offset, animated });
-    requestAnimationFrame(() => {
-      if (!followLatest.current) return;
-      list.scrollToEnd({ animated: false });
-    });
-    if (pendingFollowTimer.current !== null) clearTimeout(pendingFollowTimer.current);
-    pendingFollowTimer.current = setTimeout(() => {
+    const shouldAnimate = animated && !reduceMotion;
+    if (pendingFollowTimer.current !== null) {
+      clearTimeout(pendingFollowTimer.current);
       pendingFollowTimer.current = null;
-      if (!followLatest.current) return;
-      const currentMetrics = scrollMetrics.current;
-      list.scrollToOffset({
-        offset: Math.max(0, currentMetrics.contentHeight - currentMetrics.viewportHeight),
-        animated: false,
-      });
-    }, 100);
-  }, []);
+    }
+    // Single scroll primitive to avoid competing scroll commands during streaming.
+    list.scrollToEnd({ animated: shouldAnimate });
+    if (shouldAnimate) {
+      // One follow-up after layout settles; no repeated timer loop.
+      pendingFollowTimer.current = setTimeout(() => {
+        pendingFollowTimer.current = null;
+        if (!followLatest.current) return;
+        feedRef.current?.scrollToEnd({ animated: false });
+      }, 120);
+    }
+  }, [reduceMotion]);
 
   useEffect(() => () => {
     if (pendingFollowTimer.current !== null) clearTimeout(pendingFollowTimer.current);
@@ -554,14 +564,15 @@ export const AgentColumn = memo(function AgentColumn({
       contentHeight: contentSize.height,
       viewportHeight: layoutMeasurement.height,
     };
-    const atBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height) < 56;
+    const distanceFromBottom = contentSize.height - (contentOffset.y + layoutMeasurement.height);
+    const atBottom = distanceFromBottom < 56;
     if (atBottom) {
-      followLatest.current = true;
-      userScrollIntent.current = false;
-      setShowJumpToLatest(false);
+      if (!followLatest.current) followLatest.current = true;
+      if (userScrollIntent.current) userScrollIntent.current = false;
+      setShowJumpToLatest((current) => (current ? false : current));
     } else if (userScrollIntent.current) {
-      followLatest.current = false;
-      setShowJumpToLatest(true);
+      if (followLatest.current) followLatest.current = false;
+      setShowJumpToLatest((current) => (current ? current : true));
     }
   }, []);
 
@@ -580,16 +591,14 @@ export const AgentColumn = memo(function AgentColumn({
     followLatest.current = true;
     userScrollIntent.current = false;
     setShowJumpToLatest(false);
-    scrollToLatest(true);
-  }, [scrollToLatest]);
+    scrollToLatest(!reduceMotion);
+  }, [reduceMotion, scrollToLatest]);
 
   const onFeedContentSizeChange = useCallback((_width: number, height: number) => {
     scrollMetrics.current.contentHeight = height;
     if (followLatest.current) {
       setShowJumpToLatest(false);
       scrollToLatest(false);
-    } else {
-      setShowJumpToLatest(true);
     }
   }, [scrollToLatest]);
 
@@ -614,7 +623,11 @@ export const AgentColumn = memo(function AgentColumn({
         backgroundColor: isDropTarget ? theme.colors.surface2 : theme.colors.surface1,
         overflow: "hidden",
         zIndex: isDragging ? 10 : 0,
-        transform: isDragging ? [{ translateX: dragOffsetX }, { scale: 1.02 }] : undefined,
+        transform: isDragging
+          ? reduceMotion
+            ? undefined
+            : [{ translateX: dragOffsetX }, { scale: 1.02 }]
+          : undefined,
         shadowColor: theme.colors.foreground,
         shadowOffset: { width: 0, height: isDragging ? 6 : 0 },
         shadowOpacity: isDragging ? 0.2 : 0,
@@ -638,6 +651,11 @@ export const AgentColumn = memo(function AgentColumn({
             {projectTitle} / {workspaceTitle}
             {branch}
           </Text>
+          {!workspace && !agent ? (
+            <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+              Colonna orfana: workspace o agente non disponibile su questo host.
+            </Text>
+          ) : null}
           {editingTitle ? (
             <View style={{ gap: 6 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -706,7 +724,9 @@ export const AgentColumn = memo(function AgentColumn({
                 Titolo personalizzato visibile in Matrix
               </Text>
               {titleError ? (
-                <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{titleError}</Text>
+                <Text selectable numberOfLines={2} style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                  {titleError.length > 200 ? titleError.slice(0, 200) + "…" : titleError}
+                </Text>
               ) : null}
             </View>
           ) : (
@@ -799,6 +819,7 @@ export const AgentColumn = memo(function AgentColumn({
                 accessibilityHint="Matrix invia la richiesta all’agente, ma non può verificare se il heartbeat viene creato."
                 onPress={() => {
                   Keyboard.dismiss();
+                  setSendError(null);
                   setHeartbeatOpen(true);
                 }}
                 style={({ pressed }) => actionButtonStyle(pressed)}
@@ -1110,9 +1131,24 @@ const MessageComposer = memo(function MessageComposer({
     });
   }, [disabled, draft, onSend, sending]);
 
+  const onKeyDown = useCallback((event: unknown) => {
+    const keyEvent = event as { key?: string; nativeEvent?: { key?: string }; preventDefault?(): void };
+    const key = keyEvent.nativeEvent?.key ?? keyEvent.key;
+    const modifier = (keyEvent as { ctrlKey?: boolean; metaKey?: boolean }).ctrlKey ||
+      (keyEvent as { ctrlKey?: boolean; metaKey?: boolean }).metaKey;
+    if (key === "Enter" && modifier) {
+      keyEvent.preventDefault?.();
+      submit();
+    }
+  }, [submit]);
+
   return (
     <View style={{ padding: 10, borderTopWidth: 1, borderTopColor: theme.colors.border, gap: 6 }}>
-      {error ? <Text numberOfLines={2} style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text> : null}
+      {error ? (
+        <Text selectable numberOfLines={3} style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+          {error.length > 320 ? error.slice(0, 320) + "…" : error}
+        </Text>
+      ) : null}
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 7 }}>
         <TextInput
           accessibilityLabel="Scrivi il prossimo messaggio per l'agente"
@@ -1122,6 +1158,7 @@ const MessageComposer = memo(function MessageComposer({
           placeholderTextColor={theme.colors.foregroundMuted}
           multiline
           editable={!disabled && !sending}
+          {...({ onKeyDown } as unknown as React.ComponentProps<typeof TextInput>)}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           style={{
@@ -1163,11 +1200,11 @@ const MessageComposer = memo(function MessageComposer({
           </Text>
         </Pressable>
       </View>
-      {isAgentRunning ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
-          Il messaggio verrà messo in coda al turno in corso.
-        </Text>
-      ) : null}
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+        {isAgentRunning
+          ? "Il messaggio verrà messo in coda al turno in corso. Su web: Ctrl/Cmd+Invio per inviare."
+          : "Su web: Ctrl/Cmd+Invio per inviare."}
+      </Text>
     </View>
   );
 });
@@ -1194,7 +1231,12 @@ const HeartbeatComposer = memo(function HeartbeatComposer({
   const [stopCondition, setStopCondition] = useState("");
   const [submitted, setSubmitted] = useState(false);
   useEffect(() => {
-    if (!open) setSubmitted(false);
+    if (!open) {
+      setSubmitted(false);
+      setCadence("");
+      setTask("");
+      setStopCondition("");
+    }
   }, [open]);
   const submit = useCallback(async () => {
     const interval = cadence.trim();
@@ -1260,6 +1302,7 @@ const HeartbeatComposer = memo(function HeartbeatComposer({
               placeholder="Frequenza · es. ogni 15 minuti"
               placeholderTextColor={theme.colors.foregroundMuted}
               autoCorrect={false}
+              autoFocus={open}
               style={inputStyle}
             />
             <TextInput
@@ -1280,7 +1323,11 @@ const HeartbeatComposer = memo(function HeartbeatComposer({
               multiline
               style={[inputStyle, { minHeight: 60, textAlignVertical: "top" }]}
             />
-            {error ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text> : null}
+            {error ? (
+              <Text selectable numberOfLines={3} style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+                {error.length > 320 ? error.slice(0, 320) + "…" : error}
+              </Text>
+            ) : null}
           </>
         )}
         <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
@@ -1324,6 +1371,13 @@ const HeartbeatComposer = memo(function HeartbeatComposer({
   );
 });
 
+const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default: "ui-monospace, SFMono-Regular, Menlo, monospace" }) as string;
+
+function openExternalLink(url: string) {
+  if (!/^https?:\/\//i.test(url)) return;
+  void Linking.openURL(url).catch(() => {});
+}
+
 const CompactMessageText = memo(function CompactMessageText({
   text,
   theme,
@@ -1334,7 +1388,7 @@ const CompactMessageText = memo(function CompactMessageText({
   compact: boolean;
 }) {
   const [showFullText, setShowFullText] = useState(false);
-  const normalized = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim();
+  const normalized = text.trim();
   const isLong = normalized.length > 1200;
   const clipped = isLong && !showFullText ? normalized.slice(0, 1200).trimEnd() + "…" : normalized;
   const blocks: Array<{ kind: "text" | "code"; lines: string[] }> = [];
@@ -1358,7 +1412,7 @@ const CompactMessageText = memo(function CompactMessageText({
         if (block.kind === "code") {
           return (
             <View key={`code-${index}`} style={{ padding: 6, borderRadius: 5, backgroundColor: theme.colors.surface2 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 11, lineHeight: 16, fontFamily: "Menlo" }}>
+              <Text selectable style={{ color: theme.colors.foreground, fontSize: 11, lineHeight: 16, fontFamily: MONO_FONT }}>
                 {block.lines.join("\n")}
               </Text>
             </View>
@@ -1374,7 +1428,7 @@ const CompactMessageText = memo(function CompactMessageText({
           <View key={`line-${index}`} style={{ flexDirection: "row", alignItems: "flex-start" }}>
             {list ? <Text style={{ color: theme.colors.accent, fontSize, lineHeight: 19 }}>• </Text> : null}
             {quote ? <Text style={{ color: theme.colors.accent, fontSize, lineHeight: 19 }}>› </Text> : null}
-            <Text style={{ flex: 1, color: quote ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize, lineHeight: 19 }}>
+            <Text selectable style={{ flex: 1, color: quote ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize, lineHeight: 19 }}>
               {inlineMessageParts(content, theme, Boolean(heading))}
             </Text>
           </View>
@@ -1398,24 +1452,65 @@ const CompactMessageText = memo(function CompactMessageText({
 });
 
 function inlineMessageParts(text: string, theme: Theme, heading: boolean) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g).filter(Boolean);
-  return tokens.map((token, index) => {
-    const bold = token.startsWith("**") && token.endsWith("**");
-    const code = token.startsWith("`") && token.endsWith("`");
-    const italic = !bold && token.startsWith("*") && token.endsWith("*");
-    const value = bold ? token.slice(2, -2) : code || italic ? token.slice(1, -1) : token;
-    if (!bold && !code && !italic && !heading) return value;
+  // Support markdown links, inline code, bold, italic, and raw URLs.
+  const tokenRe = /(\[[^\]]+\]\((https?:\/\/[^)\s]+)\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*|https?:\/\/[^\s)]+)/g;
+  const nodes: Array<string | { label: string; url?: string; bold?: boolean; code?: boolean; italic?: boolean }> = [];
+  let lastIndex = 0;
+  for (const match of text.matchAll(tokenRe)) {
+    const index = match.index ?? 0;
+    if (index > lastIndex) nodes.push(text.slice(lastIndex, index));
+    const token = match[0];
+    const mdLabel = match[1];
+    const mdUrl = match[2];
+    if (mdLabel && mdUrl) {
+      nodes.push({ label: mdLabel.slice(1, mdLabel.indexOf("](")), url: mdUrl });
+    } else if (/^https?:\/\//.test(token)) {
+      const clean = token.replace(/[.,;:!?]+$/, "");
+      const trailing = token.slice(clean.length);
+      nodes.push({ label: clean, url: clean });
+      if (trailing) nodes.push(trailing);
+    } else if (token.startsWith("**")) {
+      nodes.push({ label: token.slice(2, -2), bold: true });
+    } else if (token.startsWith("`")) {
+      nodes.push({ label: token.slice(1, -1), code: true });
+    } else if (token.startsWith("*")) {
+      nodes.push({ label: token.slice(1, -1), italic: true });
+    } else {
+      nodes.push(token);
+    }
+    lastIndex = index + token.length;
+  }
+  if (lastIndex < text.length) nodes.push(text.slice(lastIndex));
+  if (nodes.length === 0) nodes.push(text);
+
+  return nodes.map((node, index) => {
+    if (typeof node === "string") {
+      if (!heading) return node;
+      return <Text key={index} style={{ fontWeight: "700", color: theme.colors.foreground }}>{node}</Text>;
+    }
+    if (node.url) {
+      return (
+        <Text
+          key={index}
+          accessibilityRole="link"
+          onPress={() => openExternalLink(node.url!)}
+          style={{ color: theme.colors.accent, textDecorationLine: "underline" }}
+        >
+          {node.label}
+        </Text>
+      );
+    }
     return (
       <Text
         key={index}
         style={{
-          color: code ? theme.colors.accent : theme.colors.foreground,
-          fontWeight: bold || heading ? "700" : "400",
-          fontStyle: italic ? "italic" : "normal",
-          fontFamily: code ? "Menlo" : undefined,
+          color: node.code ? theme.colors.accent : theme.colors.foreground,
+          fontWeight: node.bold || heading ? "700" : "400",
+          fontStyle: node.italic ? "italic" : "normal",
+          fontFamily: node.code ? MONO_FONT : undefined,
         }}
       >
-        {value}
+        {node.label}
       </Text>
     );
   });

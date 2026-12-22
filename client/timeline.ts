@@ -57,8 +57,17 @@ function upsertTimelineRowsInPlace(
   rows: BoardTimelineRow[],
   nextRows: readonly BoardTimelineRow[],
 ): void {
+  // Index keys once so merging a streaming batch stays O(n + m) instead of O(n * m).
+  const indexByKey = new Map<string, number>();
+  for (let index = 0; index < rows.length; index += 1) indexByKey.set(rows[index].key, index);
+  const reindexFrom = (start: number) => {
+    for (let index = start; index < rows.length; index += 1) {
+      indexByKey.set(rows[index].key, index);
+    }
+  };
+
   for (const next of nextRows) {
-    let index = rows.findIndex((row) => row.key === next.key);
+    let index = indexByKey.get(next.key) ?? -1;
 
     if (
       index === -1 &&
@@ -79,7 +88,9 @@ function upsertTimelineRowsInPlace(
         replacement.seq !== previous.seq
       ) {
         rows.splice(index, 1);
-        rows.splice(findTimelineInsertionIndex(rows, replacement.seq), 0, replacement);
+        const insertionIndex = findTimelineInsertionIndex(rows, replacement.seq);
+        rows.splice(insertionIndex, 0, replacement);
+        reindexFrom(Math.min(index, insertionIndex));
       } else {
         rows[index] = replacement;
       }
@@ -89,6 +100,7 @@ function upsertTimelineRowsInPlace(
     const insertionIndex =
       next.seq === undefined ? rows.length : findTimelineInsertionIndex(rows, next.seq);
     rows.splice(insertionIndex, 0, next);
+    reindexFrom(insertionIndex);
   }
 }
 

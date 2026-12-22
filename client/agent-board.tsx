@@ -1,12 +1,13 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useDeferredValue, useLayoutEffect, useRef, useState } from "react";
 import {
-  KeyboardAvoidingView,
   AccessibilityInfo,
+  KeyboardAvoidingView,
   Pressable,
   ScrollView as NativeScrollView,
   Text,
   useWindowDimensions,
   View,
+  type ListRenderItemInfo,
 } from "react-native";
 import {
   useAgent,
@@ -22,10 +23,11 @@ import {
   type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { FlatList, Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { AgentColumn } from "./agent-column";
 import { agentBoardSettings } from "../shared/board-settings";
 import { subscribeToColumnDrag, type BrowserPointerEvent } from "./web";
+import { useReduceMotion } from "./motion";
 
 type Theme = PluginScreenProps["theme"];
 
@@ -63,9 +65,11 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
   const paseo = usePaseo();
   const settings = useSettings(agentBoardSettings);
   const toast = useToast();
+  const reduceMotion = useReduceMotion();
   const { width: viewportWidth } = useWindowDimensions();
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [removedColumn, setRemovedColumn] = useState<{ column: BoardColumnConfig; index: number } | null>(null);
+  const addButtonRef = useRef<ComponentRef<typeof Pressable> | null>(null);
+  const [removedColumns, setRemovedColumns] = useState<Array<{ column: BoardColumnConfig; index: number }>>([]);
   const [savingColumns, setSavingColumns] = useState(false);
   const [pointerDragActive, setPointerDragActive] = useState(false);
   const [dragVisual, setDragVisual] = useState<DragVisualState | null>(null);
@@ -77,6 +81,10 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
   const boardScrollOffsetRef = useRef(0);
   const boardScrollContentWidthRef = useRef(0);
   const columnsRef = useRef<BoardColumnConfig[]>([]);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const pendingColumnsRef = useRef<BoardColumnConfig[] | null>(null);
+  const persistLoopRef = useRef<Promise<boolean> | null>(null);
   const saveColumnsRef = useRef<(columns: BoardColumnConfig[]) => Promise<boolean>>(async () => false);
   const dragSessionRef = useRef<BoardDragSession | null>(null);
   const columnActionsRef = useRef<{
@@ -198,9 +206,16 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
       const elapsedMs = previousFrame === 0 ? 16 : Math.min(50, timestamp - previousFrame);
       previousFrame = timestamp;
       if (session.moved) {
+        // Refresh viewport rect in case layout changed while dragging.
+        boardViewportRef.current?.measureInWindow((left, _top, width) => {
+          if (Number.isFinite(left) && width > 0) {
+            boardScrollLeftRef.current = left;
+            boardScrollWidthRef.current = width;
+          }
+        });
         const left = boardScrollLeftRef.current;
         const width = boardScrollWidthRef.current;
-        const edgeSize = Math.min(columnWidth, width / 3);
+        const edgeSize = Math.min(columnWidth, Math.max(60, width / 3));
         const right = left + width;
         const currentOffset = boardScrollOffsetRef.current;
         let velocity = 0;
@@ -209,12 +224,14 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
         } else if (session.lastX > right - edgeSize) {
           velocity = 720 * clamp((session.lastX - (right - edgeSize)) / edgeSize, 0, 1);
         }
-        const maxOffset = Math.max(0, boardScrollContentWidthRef.current - width);
-        const nextOffset = clamp(currentOffset + velocity * elapsedMs / 1000, 0, maxOffset);
-        if (nextOffset !== currentOffset) {
-          boardScrollOffsetRef.current = nextOffset;
-          boardScrollRef.current?.scrollTo({ x: nextOffset, animated: false });
-          updateTarget(session, session.lastX, nextOffset);
+        if (velocity !== 0 && !reduceMotion) {
+          const maxOffset = Math.max(0, boardScrollContentWidthRef.current - width);
+          const nextOffset = clamp(currentOffset + velocity * elapsedMs / 1000, 0, maxOffset);
+          if (nextOffset !== currentOffset) {
+            boardScrollOffsetRef.current = nextOffset;
+            boardScrollRef.current?.scrollTo({ x: nextOffset, animated: false });
+            updateTarget(session, session.lastX, nextOffset);
+          }
         }
       }
       frameHandle = requestAnimationFrame(scrollAtEdges);
@@ -273,7 +290,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
       cancelQueuedVisual();
       unsubscribeDrag();
     };
-  }, [columnWidth, layout.platform, pointerDragActive, viewportWidth]);
+  }, [columnWidth, layout.platform, pointerDragActive, reduceMotion, viewportWidth]);
 
   if (settings.status === "loading") return <Loading />;
 
@@ -314,34 +331,69 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
     );
   }
 
-  const saveColumns = async (nextColumns: BoardColumnConfig[]) => {
-    if (savingColumnsRef.current || settings.saving) return false;
-    savingColumnsRef.current = true;
-    setSavingColumns(true);
-    try {
-      const saved = await settings.save({ columns: nextColumns }, settings.revision);
-      if (!saved) {
-        toast.error("La lavagna non è stata salvata. Ricarico le impostazioni.");
-        await settings.reload();
-        return false;
+  const queueSaveColumns = useCallback((nextColumns: BoardColumnConfig[]) => {
+    pendingColumnsRef.current = nextColumns;
+    if (persistLoopRef.current) return persistLoopRef.current;
+
+    const loop = (async () => {
+      let ok = true;
+      savingColumnsRef.current = true;
+      setSavingColumns(true);
+      try {
+        while (pendingColumnsRef.current) {
+          const target = pendingColumnsRef.current;
+          pendingColumnsRef.current = null;
+          const current = settingsRef.current;
+          if (current.status !== "ready") {
+            ok = false;
+            break;
+          }
+          const saved = await current.save({ columns: target }, current.revision);
+          if (saved) {
+            // Refresh settings so the next queued save uses the new revision, and give React
+            // one frame to publish the updated `settingsRef` before continuing the loop.
+            await current.reload();
+            if (pendingColumnsRef.current) {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+            }
+          } else {
+            ok = false;
+            pendingColumnsRef.current = null;
+            toast.error("La lavagna non è stata salvata. Ricarico le impostazioni.");
+            await settingsRef.current.reload();
+            break;
+          }
+        }
+      } catch (error) {
+        ok = false;
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        savingColumnsRef.current = false;
+        setSavingColumns(false);
+        persistLoopRef.current = null;
       }
-      return true;
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-      return false;
-    } finally {
-      savingColumnsRef.current = false;
-      setSavingColumns(false);
+      return ok;
+    })();
+
+    persistLoopRef.current = loop;
+    return loop;
+  }, [toast]);
+
+  saveColumnsRef.current = queueSaveColumns;
+
+  const handlePickerOpenChange = useCallback((open: boolean) => {
+    setPickerOpen(open);
+    if (!open && layout.platform === "web") {
+      (addButtonRef.current as unknown as { focus?: () => void } | null)?.focus?.();
     }
-  };
-  saveColumnsRef.current = saveColumns;
+  }, [layout.platform]);
 
   const addAgent = async (column: BoardColumnConfig) => {
     if (columns.some((current) => current.agentId === column.agentId)) {
       toast.show("Questa chat è già nella lavagna.");
       return false;
     }
-    const saved = await saveColumns([...columns, column]);
+    const saved = await queueSaveColumns([...columns, column]);
     if (saved) toast.show("Chat aggiunta alla lavagna.", { variant: "success" });
     return saved;
   };
@@ -350,31 +402,31 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
     const index = columns.findIndex((column) => column.agentId === agentId);
     if (index < 0) return;
     const column = columns[index];
-    const saved = await saveColumns(columns.filter((current) => current.agentId !== agentId));
+    const saved = await queueSaveColumns(columns.filter((current) => current.agentId !== agentId));
     if (saved) {
-      setRemovedColumn({ column, index });
+      setRemovedColumns((current) => [{ column, index }, ...current].slice(0, 5));
       toast.show("Chat rimossa dalla lavagna.");
     }
   };
 
   const undoRemoveAgent = async () => {
-    if (!removedColumn || settings.saving) return;
+    const lastRemoved = removedColumns[0];
+    if (!lastRemoved) return;
     const nextColumns = [...columns];
-    nextColumns.splice(Math.min(removedColumn.index, nextColumns.length), 0, removedColumn.column);
-    if (await saveColumns(nextColumns)) {
-      setRemovedColumn(null);
+    nextColumns.splice(Math.min(lastRemoved.index, nextColumns.length), 0, lastRemoved.column);
+    if (await queueSaveColumns(nextColumns)) {
+      setRemovedColumns((current) => current.slice(1));
       toast.show("Chat ripristinata nella lavagna.", { variant: "success" });
     }
   };
 
   const moveAgent = async (agentId: string, offset: -1 | 1, title?: string) => {
-    if (settings.saving) return;
     const index = columns.findIndex((column) => column.agentId === agentId);
     const nextIndex = index + offset;
     if (index < 0 || nextIndex < 0 || nextIndex >= columns.length) return;
     const nextColumns = [...columns];
     [nextColumns[index], nextColumns[nextIndex]] = [nextColumns[nextIndex], nextColumns[index]];
-    if (await saveColumns(nextColumns)) {
+    if (await queueSaveColumns(nextColumns)) {
       AccessibilityInfo.announceForAccessibility(
         `${title ?? nextColumns[nextIndex].title ?? "Chat agente"}, posizione ${nextIndex + 1} di ${nextColumns.length}.`,
       );
@@ -391,7 +443,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
       }
       return { ...column, title: nextTitle };
     });
-    return saveColumns(nextColumns);
+    return queueSaveColumns(nextColumns);
   };
 
   const visibleColumns = columns;
@@ -411,7 +463,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
       }
     >
       <View ref={boardViewportRef} style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
-        {removedColumn ? (
+        {removedColumns[0] ? (
           <View
             accessibilityLiveRegion="polite"
             style={{
@@ -427,20 +479,24 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
             }}
           >
             <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 13 }}>
-              Chat rimossa dalla lavagna.
+              {removedColumns.length > 1
+                ? `${removedColumns.length} chat rimosse dalla lavagna.`
+                : "Chat rimossa dalla lavagna."}
             </Text>
             <Pressable
               accessibilityRole="button"
-              disabled={settings.saving || savingColumns}
+              disabled={savingColumns}
               onPress={() => void undoRemoveAgent()}
-              style={{ minHeight: 44, paddingHorizontal: 10, justifyContent: "center", opacity: settings.saving || savingColumns ? 0.55 : 1 }}
+              style={{ minHeight: 44, paddingHorizontal: 10, justifyContent: "center", opacity: savingColumns ? 0.55 : 1 }}
             >
-              <Text style={{ color: theme.colors.accent, fontWeight: "600" }}>Annulla</Text>
+              <Text style={{ color: theme.colors.accent, fontWeight: "600" }}>
+                {removedColumns.length > 1 ? "Annulla ultima" : "Annulla"}
+              </Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Chiudi avviso di rimozione"
-              onPress={() => setRemovedColumn(null)}
+              onPress={() => setRemovedColumns([])}
               style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
             >
               <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
@@ -455,10 +511,10 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
             style={{ flex: 1, minHeight: 0 }}
             keyboardShouldPersistTaps="handled"
             scrollEventThrottle={16}
-            onScroll={(event) => {
+            onScroll={(event: { nativeEvent: { contentOffset: { x: number } } }) => {
               boardScrollOffsetRef.current = event.nativeEvent.contentOffset.x;
             }}
-            onContentSizeChange={(width) => {
+            onContentSizeChange={(width: number) => {
               boardScrollContentWidthRef.current = width;
             }}
             contentContainerStyle={{
@@ -471,6 +527,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
             showsHorizontalScrollIndicator
           >
             <Pressable
+              ref={addButtonRef}
               accessibilityRole="button"
               accessibilityLabel="Aggiungi una chat agente alla lavagna"
               disabled={settings.saving || savingColumns || isDraggingColumns}
@@ -507,7 +564,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
                 removeDisabled={settings.saving || savingColumns}
                 isDragging={dragVisual?.agentId === column.agentId}
                 isDropTarget={dragVisual?.targetAgentId === column.agentId && dragVisual.agentId !== column.agentId}
-                dragOffsetX={dragVisual?.agentId === column.agentId ? dragVisual.offsetX : 0}
+                dragOffsetX={!reduceMotion && dragVisual?.agentId === column.agentId ? dragVisual.offsetX : 0}
                 onDragStart={startColumnDrag}
                 onRenameTitle={handleColumnRename}
                 onMove={handleColumnMove}
@@ -540,6 +597,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
               l’agente.
             </Text>
             <Pressable
+              ref={addButtonRef}
               accessibilityRole="button"
               accessibilityLabel="Aggiungi una chat agente alla lavagna"
               disabled={settings.saving || savingColumns}
@@ -565,7 +623,7 @@ export function AgentBoardScreen({ host, theme, layout, navigation }: PluginScre
           hostId={host.id}
           theme={theme}
           pinnedAgentIds={columns.map((column) => column.agentId)}
-          onOpenChange={setPickerOpen}
+          onOpenChange={handlePickerOpenChange}
           onChooseAgent={addAgent}
         />
       </View>
@@ -615,12 +673,17 @@ function AgentPickerContent({
   onChooseAgent,
 }: AgentPickerContentProps) {
   const [step, setStep] = useState<PickerStep>("project");
-  const [projectId, setProjectId] = useState<string | null>(null);
-  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+  const [projectRef, setProjectRef] = useState<ProjectRef | null>(null);
+  const [workspaceRef, setWorkspaceRef] = useState<WorkspaceRef | null>(null);
   const [choosingAgentId, setChoosingAgentId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const normalizedSearch = searchQuery.trim().toLocaleLowerCase();
+  // Keep typing responsive while filtering large project/workspace/agent lists.
+  const deferredSearch = useDeferredValue(searchQuery);
+  const normalizedSearch = deferredSearch.trim().toLocaleLowerCase();
+  const projectId = projectRef?.id ?? null;
+  const workspaceId = workspaceRef?.id ?? null;
 
+  // Plugin client-state hooks read a synchronous snapshot; no artificial loading delay is needed.
   const projects = useProjects({
     hosts: [hostId],
     orderBy: "displayName",
@@ -666,6 +729,48 @@ function AgentPickerContent({
   const stepTitle =
     step === "project" ? "1. Scegli un progetto" : step === "workspace" ? "2. Scegli un workspace" : "3. Scegli un agente";
 
+  const listItems: Array<ProjectRef | WorkspaceRef | AgentRef> =
+    step === "project" ? [...projects] : step === "workspace" ? [...workspaces] : [...agents];
+
+  const renderPickerItem = ({ item }: ListRenderItemInfo<ProjectRef | WorkspaceRef | AgentRef>) => {
+    if (item.kind === "project") {
+      return (
+        <ProjectOption
+          projectRef={item}
+          theme={theme}
+          onSelect={(id, ref) => {
+            setProjectRef(ref);
+            setWorkspaceRef(null);
+            setSearchQuery("");
+            setStep("workspace");
+          }}
+        />
+      );
+    }
+    if (item.kind === "workspace") {
+      return (
+        <WorkspaceOption
+          workspaceRef={item}
+          theme={theme}
+          onSelect={(id, ref) => {
+            setWorkspaceRef(ref);
+            setSearchQuery("");
+            setStep("agent");
+          }}
+        />
+      );
+    }
+    return (
+      <AgentOption
+        agentRef={item}
+        theme={theme}
+        pinned={pinnedAgentIds.includes(item.id)}
+        busy={choosingAgentId !== null}
+        onSelect={chooseAgent}
+      />
+    );
+  };
+
   return (
     <Modal.Content
       scrollable={false}
@@ -681,8 +786,14 @@ function AgentPickerContent({
                 hitSlop={4}
                 onPress={() => {
                   setSearchQuery("");
-                  if (step === "agent") setStep("workspace");
-                  else setStep("project");
+                  if (step === "agent") {
+                    setWorkspaceRef(null);
+                    setStep("workspace");
+                  } else {
+                    setProjectRef(null);
+                    setWorkspaceRef(null);
+                    setStep("project");
+                  }
                 }}
                 style={{ minHeight: 44, justifyContent: "center" }}
               >
@@ -704,7 +815,16 @@ function AgentPickerContent({
           </Pressable>
         </View>
 
+        {projectRef || workspaceRef ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
+            {projectRef ? <PickerProjectName projectRef={projectRef} /> : null}
+            {projectRef && workspaceRef ? " / " : null}
+            {workspaceRef ? <PickerWorkspaceName workspaceRef={workspaceRef} /> : null}
+          </Text>
+        ) : null}
+
         <TextInput
+          key={step}
           accessibilityLabel={
             step === "project"
               ? "Cerca un progetto"
@@ -714,6 +834,7 @@ function AgentPickerContent({
           }
           value={searchQuery}
           onChangeText={setSearchQuery}
+          autoFocus
           placeholder={
             step === "project"
               ? "Cerca un progetto…"
@@ -733,78 +854,54 @@ function AgentPickerContent({
             fontSize: 14,
           }}
         />
-        <ScrollView
+
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {`${listItems.length} risultati`}
+        </Text>
+
+        <FlatList
+          key={step}
           style={{ flex: 1, minHeight: 0 }}
+          data={listItems}
+          keyExtractor={(item) => item.key}
+          renderItem={renderPickerItem}
+          keyboardShouldPersistTaps="handled"
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          windowSize={7}
           contentContainerStyle={{ gap: 8, paddingBottom: 8 }}
-        >
-          {step === "project" ? (
-            projects.length > 0 ? (
-              projects.map((projectRef) => (
-                <ProjectOption
-                  key={projectRef.key}
-                  projectRef={projectRef}
-                  theme={theme}
-                  onSelect={(id) => {
-                    setProjectId(id);
-                    setWorkspaceId(null);
-                    setSearchQuery("");
-                    setStep("workspace");
-                  }}
-                />
-              ))
-            ) : (
-              <PickerEmpty
-                theme={theme}
-                text={normalizedSearch ? "Nessun progetto corrisponde alla ricerca." : "Non ci sono progetti registrati su questo host."}
-              />
-            )
-          ) : null}
-
-          {step === "workspace" ? (
-            workspaces.length > 0 ? (
-              workspaces.map((workspaceRef) => (
-                <WorkspaceOption
-                  key={workspaceRef.key}
-                  workspaceRef={workspaceRef}
-                  theme={theme}
-                  onSelect={(id) => {
-                    setWorkspaceId(id);
-                    setSearchQuery("");
-                    setStep("agent");
-                  }}
-                />
-              ))
-            ) : (
-              <PickerEmpty
-                theme={theme}
-                text={normalizedSearch ? "Nessun workspace corrisponde alla ricerca." : "Questo progetto non ha workspace attivi da selezionare."}
-              />
-            )
-          ) : null}
-
-          {step === "agent" ? (
-            agents.length > 0 ? (
-              agents.map((agentRef) => (
-                <AgentOption
-                  key={agentRef.key}
-                  agentRef={agentRef}
-                  theme={theme}
-                  pinned={pinnedAgentIds.includes(agentRef.id)}
-                  busy={choosingAgentId !== null}
-                  onSelect={chooseAgent}
-                />
-              ))
-            ) : (
-              <PickerEmpty
-                theme={theme}
-                text={normalizedSearch ? "Nessuna chat agente corrisponde alla ricerca." : "Questo workspace non contiene chat agente selezionabili."}
-              />
-            )
-          ) : null}
-        </ScrollView>
+          ListEmptyComponent={
+            <PickerEmpty
+              theme={theme}
+              text={
+                normalizedSearch
+                  ? (step === "project"
+                      ? "Nessun progetto corrisponde alla ricerca."
+                      : step === "workspace"
+                        ? "Nessun workspace corrisponde alla ricerca."
+                        : "Nessuna chat agente corrisponde alla ricerca.")
+                  : (step === "project"
+                      ? "Non ci sono progetti registrati su questo host."
+                      : step === "workspace"
+                        ? "Questo progetto non ha workspace attivi da selezionare."
+                        : "Questo workspace non contiene chat agente selezionabili.")
+              }
+            />
+          }
+        />
 
     </Modal.Content>
   );
+}
+
+function PickerProjectName({ projectRef }: { projectRef: ProjectRef }) {
+  const project = useProject(projectRef);
+  return <>{project?.displayName ?? ""}</>;
+}
+
+function PickerWorkspaceName({ workspaceRef }: { workspaceRef: WorkspaceRef }) {
+  const workspace = useWorkspace(workspaceRef);
+  return <>{workspace ? (workspace.title ?? workspace.name) : ""}</>;
 }
 
 function ProjectOption({
@@ -814,7 +911,7 @@ function ProjectOption({
 }: {
   projectRef: ProjectRef;
   theme: Theme;
-  onSelect(projectId: string): void;
+  onSelect(projectId: string, ref: ProjectRef): void;
 }) {
   const project = useProject(projectRef);
   if (!project) return null;
@@ -824,7 +921,7 @@ function ProjectOption({
       title={project.displayName}
       detail={project.rootPath}
       theme={theme}
-      onPress={() => onSelect(project.ref.id)}
+      onPress={() => onSelect(project.ref.id, project.ref)}
     />
   );
 }
@@ -836,7 +933,7 @@ function WorkspaceOption({
 }: {
   workspaceRef: WorkspaceRef;
   theme: Theme;
-  onSelect(workspaceId: string): void;
+  onSelect(workspaceId: string, ref: WorkspaceRef): void;
 }) {
   const workspace = useWorkspace(workspaceRef);
   if (!workspace) return null;
@@ -855,7 +952,7 @@ function WorkspaceOption({
       title={title}
       detail={detail}
       theme={theme}
-      onPress={() => onSelect(workspace.id)}
+      onPress={() => onSelect(workspace.id, workspace.ref)}
     />
   );
 }
